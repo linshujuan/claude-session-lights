@@ -326,6 +326,7 @@ function Get-Sessions {
         $d.pid = $pidNum
         if (-not (Test-PidAlive $pidNum ([string]$d.procStart))) { continue }  # stale file: dead or recycled pid
         if ($d.PSObject.Properties['spare'] -and $d.spare) { continue } # pre-warmed spare, not a real session
+        if ($d.PSObject.Properties['entrypoint'] -and $d.entrypoint -eq 'sdk-cli') { continue } # scripted `claude -p` from background tools
         if (-not $d.status) { continue }
         # An idle session whose last turn ended on a question is waiting on the user too.
         if ($d.status -eq 'idle') {
