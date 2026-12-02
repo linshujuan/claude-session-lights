@@ -20,8 +20,10 @@ With session names hidden (for screen sharing):
 - **Subagent aware.** A session whose background subagents are still writing is shown as *working* (`×N` subagents), not idle.
 - **Alerts without noise.** A row (and the window border) flashes three times and a system chime plays once a session has been waiting for 4 seconds — once per question, not on every flicker.
 - **Unread dot.** A red dot marks a session that just finished a turn; click the row to clear it.
-- **Click a row to open the session.** Claude is brought to the front and the session is opened from its sidebar via UI Automation. In split view nothing is switched.
+- **Click a row to open the session.** Claude is brought to the front and the session is opened from its sidebar via UI Automation. Split view works like a sidebar click: the pane already showing the session gets focus, otherwise the session opens in the focused pane.
+- **Waiting sessions stay listed.** Claude stops the process of an idle session after a while; a session that was waiting on you keeps its amber row until you answer, reopen, archive or delete it (right-click → Remove this row to drop it by hand). These rows count as waiting in the header and the tray. The list survives a restart in `dormant.json`. Terminal sessions are not kept: they cannot be reopened from the sidebar.
 - **Privacy.** Hide all session names (eye button), or just one (hover a row and click its small eye, or right-click it). Hidden rows also hide the question text and current action.
+- **Plan usage.** Weekly and 5-hour usage for Claude and Codex under the header; a used-up window shows how long until it resets. `quota-fetch.ps1` refreshes it in the background every 2 minutes: Codex from the local `codex app-server`, Claude from Anthropic's usage endpoint with your Claude Code login, only while the Claude desktop app runs and at most every 5 minutes. The token is never stored or logged.
 - **Tray icon** coloured by the most urgent state; ✕ hides to the tray.
 - **Lightweight.** About 50 MB working set and a few percent of one core while sessions are busy.
 - **Chinese / English UI**, picked from the system language.
@@ -34,7 +36,7 @@ With session names hidden (for screen sharing):
 
 ## Install
 
-1. Copy `session-lights.ps1` and `start-session-lights.vbs` into one folder, for example `%USERPROFILE%\Tools\session-lights`. Keep them **outside** `~/.claude`.
+1. Copy `session-lights.ps1`, `quota-fetch.ps1` and `start-session-lights.vbs` into one folder, for example `%USERPROFILE%\Tools\session-lights`. Keep them **outside** `~/.claude`.
 2. Double-click `start-session-lights.vbs` to start it (no console window).
 3. Optional — start it together with Claude: add a `SessionStart` hook to your own `~/.claude/settings.json`:
 
