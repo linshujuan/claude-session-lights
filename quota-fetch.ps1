@@ -1,27 +1,27 @@
 # Fetches live account-wide plan limits and writes them to quota.json, run hidden by session-lights.ps1.
-#   Claude: Anthropic OAuth usage endpoint (only while the desktop app runs, every ~5 min).
+#   Claude: Anthropic OAuth usage endpoint, only with -Claude (the widget passes it when its Claude row is clicked).
 #   Codex:  the local Codex app-server (the rollout logs only update when a Codex turn ends).
+param([switch]$Claude)
 $ErrorActionPreference = 'Stop'
 # One worker at a time: a leftover one from a restarted widget would otherwise write back an older snapshot.
 $lock = New-Object System.Threading.Mutex($false, 'Local\SessionLightsQuotaFetch')
-try { if (-not $lock.WaitOne(0)) { exit 0 } } catch [System.Threading.AbandonedMutexException] {}
+# Wait for a running worker (a click run is short) rather than dropping this round.
+try { if (-not $lock.WaitOne($(if ($Claude) { 45000 } else { 15000 }))) { exit 0 } } catch [System.Threading.AbandonedMutexException] {}
 $out = Join-Path $PSScriptRoot 'quota.json'
 $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
-$data = [ordered]@{ claude = $null; claudeTried = 0; codex = $null }
+$data = [ordered]@{ claude = $null; claudeTried = 0; claudeWaitUntil = 0; codex = $null }
 # Keep the last good value of a source whose fetch fails or is skipped this round.
-if (Test-Path $out) { try { $old = Get-Content $out -Raw -Encoding UTF8 | ConvertFrom-Json; $data.claude = $old.claude; $data.claudeTried = [long]$old.claudeTried; $data.codex = $old.codex } catch {} }
+if (Test-Path $out) { try { $old = Get-Content $out -Raw -Encoding UTF8 | ConvertFrom-Json; $data.claude = $old.claude; $data.claudeTried = [long]$old.claudeTried; $data.claudeWaitUntil = [long]$old.claudeWaitUntil; $data.codex = $old.codex } catch {} }
 function Save-Quota {
     $tmp = "$out.$PID.tmp"   # per-process, so a leftover worker from a restarted widget never shares it
     $data | ConvertTo-Json -Depth 4 | Set-Content $tmp -Encoding UTF8
     Move-Item $tmp $out -Force
 }
 
-# Claude: Anthropic's OAuth usage endpoint, only while the Claude desktop app runs (the network/VPN is
-# up then) and at most every ~5 minutes; any failure just keeps the last value.
-$claudeApp = Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*\app\Claude.exe' } | Select-Object -First 1
-# Throttled on the last attempt, not the last success, so a failing call is not retried every run.
-$claudeDue = ($now - $data.claudeTried) -ge 270
-if ($claudeApp -and $claudeDue) {
+# Claude: Anthropic's OAuth usage endpoint, never polled (the user asked for no repeated calls, and a VPN
+# that is down makes it fail): only on a click, and never while a 429 Retry-After is pending.
+$claudeDue = $Claude -and ($now -ge $data.claudeWaitUntil) -and (($now - $data.claudeTried) -ge 20)
+if ($claudeDue) {
     $data.claudeTried = $now
     try { Save-Quota } catch {}   # saved first, so the next worker keeps the interval even when this call fails
     try {
@@ -29,16 +29,25 @@ if ($claudeApp -and $claudeDue) {
         $h = @{ Authorization = "Bearer $($cred.claudeAiOauth.accessToken)"; 'anthropic-beta' = 'oauth-2025-04-20' }
         $u = Invoke-RestMethod -Uri 'https://api.anthropic.com/api/oauth/usage' -Headers $h -TimeoutSec 10
         $unix = { param($iso) if ($iso) { [DateTimeOffset]::Parse($iso, [Globalization.CultureInfo]::InvariantCulture).ToUnixTimeSeconds() } }
-        # Each window on its own: one missing (no active 5h window, say) must not discard the other.
-        if ($u.five_hour -or $u.seven_day) {
+        # Only the weekly figure is shown, so a reply without it keeps the last good snapshot.
+        if ($null -ne $u.seven_day.utilization) {
             $data.claude = [ordered]@{
                 at = $now
                 fh = $u.five_hour.utilization; fhReset = & $unix $u.five_hour.resets_at
                 sd = $u.seven_day.utilization; sdReset = & $unix $u.seven_day.resets_at
             }
         }
-    } catch {}
+    } catch {
+        $resp = $_.Exception.Response
+        if ($resp -and [int]$resp.StatusCode -eq 429) {
+            $wait = 0; [void][int]::TryParse([string]$resp.Headers['Retry-After'], [ref]$wait)
+            # Counted from the response, not the request, so a slow reply does not shorten the wait.
+            $data.claudeWaitUntil = [DateTimeOffset]::Now.ToUnixTimeSeconds() + [math]::Max($wait, 600)
+        }
+    }
 }
+# A click run fetches Claude only: it never holds the lock through a Codex query the timer will do anyway.
+if ($Claude) { Save-Quota; exit 0 }
 
 $cmd = (Get-Command codex.cmd, codex.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 if ($cmd) {

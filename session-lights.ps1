@@ -58,6 +58,8 @@ $strings = @{
         showRowName = '显示这个会话名'; hideRowName = '隐藏这个会话名'; showWindow = '显示窗口'; hideNames = '隐藏会话名'
         quota5h = '5h'; quotaWeek = '周'; quotaUpdated = '更新于 {0}'; quotaBack = '{0} 后恢复'; quotaReset = '{0} 重置：{1}'
         quotaStale = '太久没更新，窗口已过期'; quotaClaudeSrc = '数据来自 Claude 桌面 App 的用量采样'
+        quotaClick = '点这一行，更新 Claude 额度'; quotaFetching = '正在更新 Claude 额度…'; quotaLimited = 'Claude 额度接口限流中，{0} 后再点更新'; quotaJust = 'Claude 额度刚查过，20 秒后可再点'; quotaDone = 'Claude 额度已更新'; quotaFailed = 'Claude 额度更新失败（网络或登录？），可再点重试'
+        quotaAt = '{0} 更新'; yesterday = '昨天'
     }
     en = @{
         busy = 'Working'; waiting = 'Waiting for you'; idle = 'Idle'; gone = 'Interrupted'
@@ -76,6 +78,8 @@ $strings = @{
         showRowName = 'Show this session name'; hideRowName = 'Hide this session name'; showWindow = 'Show window'; hideNames = 'Hide session names'
         quota5h = '5h'; quotaWeek = 'wk'; quotaUpdated = 'Updated {0}'; quotaBack = 'back in {0}'; quotaReset = '{0} resets: {1}'
         quotaStale = 'No recent sample; the window has expired'; quotaClaudeSrc = "From the Claude desktop app's usage samples"
+        quotaClick = 'Click this row to update Claude usage'; quotaFetching = 'Updating Claude usage…'; quotaLimited = 'Claude usage is rate limited; click to update in {0}'; quotaJust = 'Claude usage was just checked; click again in 20s'; quotaDone = 'Claude usage updated'; quotaFailed = 'Could not update Claude usage (network or login?); click to retry'
+        quotaAt = 'updated {0}'; yesterday = 'yesterday'
     }
 }
 $lang = if ($cfg.lang -in 'zh', 'en') { $cfg.lang } elseif ([Globalization.CultureInfo]::CurrentUICulture.Name -like 'zh*') { 'zh' } else { 'en' }
@@ -665,22 +669,51 @@ $script:rowNames = @{}      # pid -> session name
 # ---- Plan quota (Claude + Codex), refreshed every 30s ----
 $quotaFile = Join-Path $PSScriptRoot 'quota.json'
 $script:quotaFetch = $null
-# Live account-wide limits come from quota-fetch.ps1, run hidden every 2 minutes (Claude itself every ~5).
-function Start-QuotaFetch {
-    if ($script:quotaFetch -and -not $script:quotaFetch.HasExited) { return }
-    try {
-        $script:quotaFetch = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $PSScriptRoot 'quota-fetch.ps1')`"")
-    } catch { $script:quotaFetch = $null }
+$script:claudeFetch = $null
+$script:claudeAtBefore = 0
+# Live account-wide limits come from quota-fetch.ps1, run hidden every 2 minutes; Claude is fetched only
+# when its row is clicked (-Claude), so nothing polls Anthropic.
+function Start-QuotaFetch([switch]$Claude) {   # returns whether a fetch is now running
+    $slot = if ($Claude) { 'claudeFetch' } else { 'quotaFetch' }
+    $cur = Get-Variable -Scope Script -Name $slot -ValueOnly
+    if ($cur -and -not $cur.HasExited) { return $true }   # already fetching
+    $fetchArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $PSScriptRoot 'quota-fetch.ps1')`"")
+    if ($Claude) { $fetchArgs += '-Claude' }
+    try { $p = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList $fetchArgs } catch { $p = $null }
+    Set-Variable -Scope Script -Name $slot -Value $p
+    [bool]$p
 }
 
-# One source from quota.json, or $null when it is missing or older than 10 minutes.
-function Get-LiveQuota([string]$name) {
+# Click on the Claude quota row: fetch now, unless a 429 Retry-After is pending or the last try was <20s ago
+# (quota-fetch.ps1 would skip the call, so the notice says why instead of claiming an update).
+function Request-ClaudeQuota {
+    $q = $null; try { $q = Read-Shared $quotaFile | ConvertFrom-Json } catch {}
+    $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $left = [long]$q.claudeWaitUntil - $now
+    $busy = $script:claudeFetch -and -not $script:claudeFetch.HasExited
+    $script:noticeText = if ($left -gt 0) { $UiText.quotaLimited -f (Format-Countdown ([TimeSpan]::FromSeconds($left))) }
+        elseif (-not $busy -and ($now - [long]$q.claudeTried) -lt 20) { $UiText.quotaJust }
+        elseif (Start-QuotaFetch -Claude) { if (-not $busy) { $script:claudeAtBefore = [long]$q.claude.at }; $UiText.quotaFetching } else { $UiText.quotaFailed }
+    $summary.Text = $script:noticeText; $script:noticeUntil = [DateTime]::Now.AddSeconds(4)
+}
+
+# After a click's fetch exits: say whether it updated, hit the rate limit, or failed.
+function Show-ClaudeFetchResult {
+    $q = Read-Shared $quotaFile | ConvertFrom-Json
+    $left = [long]$q.claudeWaitUntil - [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    $script:noticeText = if ([long]$q.claude.at -gt $script:claudeAtBefore) { $UiText.quotaDone }
+        elseif ($left -gt 0) { $UiText.quotaLimited -f (Format-Countdown ([TimeSpan]::FromSeconds($left))) }
+        else { $UiText.quotaFailed }
+    $summary.Text = $script:noticeText; $script:noticeUntil = [DateTime]::Now.AddSeconds(5)
+}
+
+# One source from quota.json, or $null when it is missing or older than $maxMinutes.
+function Get-LiveQuota([string]$name, [double]$maxMinutes = 10) {
     if (-not (Test-Path $quotaFile)) { return $null }
     try { $c = (Read-Shared $quotaFile | ConvertFrom-Json).$name } catch { return $null }
     if (-not $c -or -not $c.at) { return $null }
     $at = [DateTimeOffset]::FromUnixTimeSeconds([long]$c.at).LocalDateTime
-    if (([DateTime]::Now - $at).TotalMinutes -ge 10) { return $null }
+    if (([DateTime]::Now - $at).TotalMinutes -ge $maxMinutes) { return $null }
     $now = [DateTime]::Now
     $fr = if ($c.fhReset) { [DateTimeOffset]::FromUnixTimeSeconds([long]$c.fhReset).LocalDateTime } else { $null }
     $sr = if ($c.sdReset) { [DateTimeOffset]::FromUnixTimeSeconds([long]$c.sdReset).LocalDateTime } else { $null }
@@ -696,18 +729,20 @@ function Get-WindowPct($pct, $reset) {
     if ($null -eq $pct -or ($reset -and $reset -le [DateTime]::Now)) { $null } else { [double]$pct }
 }
 
-# Claude: live values from quota.json (fetched only while the desktop app runs); otherwise the app's own
-# usage sample, which it writes only at launch, so only its weekly figure (sd) is shown, never its 5h one.
+# Claude: whichever is newer, the last click-fetched values in quota.json or the desktop app's own usage sample.
 function Get-ClaudeQuota {
-    $live = Get-LiveQuota 'claude'; if ($live) { return $live }
+    $live = Get-LiveQuota 'claude' ([double]::MaxValue)
     $p = Join-Path $env:APPDATA 'Claude\plan-usage-history.json'
-    if (-not (Test-Path $p)) { return $null }
-    try { $j = Read-Shared $p | ConvertFrom-Json } catch { return $null }
+    if (-not (Test-Path $p)) { return $live }
+    try { $j = Read-Shared $p | ConvertFrom-Json } catch { return $live }
     $last = @($j.samples) | Sort-Object t | Select-Object -Last 1
-    if (-not $last) { return $null }
+    if (-not $last) { return $live }
     $at = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$last.t).LocalDateTime
+    if ($live -and $live.at -ge $at) { return $live }
+    # A sample taken before a weekly reset that has since passed belongs to the old window.
+    $oldWindow = $live -and $live.sdReset -and $live.sdReset -le [DateTime]::Now -and $at -lt $live.sdReset
     [pscustomobject]@{
-        fh = $null; sd = if (([DateTime]::Now - $at).TotalHours -lt 168 -and $null -ne $last.u.sd) { [double]$last.u.sd } else { $null }
+        fh = $null; sd = if (-not $oldWindow -and ([DateTime]::Now - $at).TotalHours -lt 168 -and $null -ne $last.u.sd) { [double]$last.u.sd } else { $null }
         fhReset = $null; sdReset = $null; at = $at; no5h = $true
     }
 }
@@ -796,13 +831,17 @@ function Update-Quota {
     $quotaPanel.Children.Clear()
     if ($cfg.compact) { $quotaPanel.Visibility = 'Collapsed'; return }
     $items = @(
+        # Claude is always drawn (unknown values when nothing is known yet): its row is the only way to fetch it.
         @{ name = 'Claude'; q = $(try { Get-ClaudeQuota } catch { $null }) }
         @{ name = 'Codex'; q = $(try { Get-CodexQuota } catch { $null }) }
-    ) | Where-Object { $_.q }
+    ) | Where-Object { $_.q -or $_.name -eq 'Claude' }
     if (-not $items) { $quotaPanel.Visibility = 'Collapsed'; return }
     $quotaPanel.Visibility = 'Visible'
     foreach ($it in $items) {
         $q = $it.q
+        if ($it.name -eq 'Claude' -and -not $q) { $q = [pscustomobject]@{ fh = $null; sd = $null; fhReset = $null; sdReset = $null; at = $null } }
+        # Claude shows its weekly figure only; the 5h window is never drawn.
+        if ($it.name -eq 'Claude') { $q | Add-Member -Force -NotePropertyName no5h -NotePropertyValue $true }
         $row = New-Object System.Windows.Controls.StackPanel
         $row.Orientation = 'Horizontal'; $row.Margin = '0,1,0,1'; $row.Background = Get-Brush '#01000000'  # hit-testable for the tooltip
         $n = New-Object System.Windows.Controls.TextBlock
@@ -812,16 +851,19 @@ function Update-Quota {
         # Weekly first: Claude has no 5h figure, so its row simply ends after the weekly cell.
         $row.Children.Add((New-QuotaCell $UiText.quotaWeek $q.sd $q.sdReset)) | Out-Null
         if (-not $q.PSObject.Properties['no5h']) { $row.Children.Add((New-QuotaCell $UiText.quota5h $q.fh $q.fhReset)) | Out-Null }
-        if (([DateTime]::Now - $q.at).TotalMinutes -gt 30) {   # an old sample says so instead of passing as current
+        if ($q.at -and ([DateTime]::Now - $q.at).TotalMinutes -gt 30) {   # an old sample says so instead of passing as current
             $ts = New-Object System.Windows.Controls.TextBlock
-            $ts.Text = $q.at.ToString('HH:mm'); $ts.Foreground = Get-Brush '#66FFFFFF'; $ts.FontSize = 10; $ts.VerticalAlignment = 'Center'
+            $day = ([DateTime]::Today - $q.at.Date).Days
+            $when = if ($day -le 0) { $q.at.ToString('HH:mm') } elseif ($day -eq 1) { "$($UiText.yesterday) $($q.at.ToString('HH:mm'))" } else { $q.at.ToString('MM-dd HH:mm') }
+            $ts.Text = $UiText.quotaAt -f $when; $ts.Foreground = Get-Brush '#66FFFFFF'; $ts.FontSize = 10; $ts.VerticalAlignment = 'Center'
             $row.Children.Add($ts) | Out-Null
         }
-        $tip = @($UiText.quotaUpdated -f $q.at.ToString('MM-dd HH:mm'))
-        if ($q.fhReset) { $tip += $UiText.quotaReset -f $UiText.quota5h, $q.fhReset.ToString('MM-dd HH:mm') }
+        $tip = @(); if ($q.at) { $tip += $UiText.quotaUpdated -f $q.at.ToString('MM-dd HH:mm') }
+        if ($q.fhReset -and -not $q.PSObject.Properties['no5h']) { $tip += $UiText.quotaReset -f $UiText.quota5h, $q.fhReset.ToString('MM-dd HH:mm') }
         if ($q.sdReset) { $tip += $UiText.quotaReset -f $UiText.quotaWeek, $q.sdReset.ToString('MM-dd HH:mm') }
-        if (($null -eq $q.fh -and -not $q.PSObject.Properties['no5h']) -or $null -eq $q.sd) { $tip += $UiText.quotaStale }
-        if ($it.name -eq 'Claude' -and -not $q.PSObject.Properties['live']) { $tip += $UiText.quotaClaudeSrc }
+        if ($q.at -and (($null -eq $q.fh -and -not $q.PSObject.Properties['no5h']) -or $null -eq $q.sd)) { $tip += $UiText.quotaStale }
+        if ($it.name -eq 'Claude' -and $q.at -and -not $q.PSObject.Properties['live']) { $tip += $UiText.quotaClaudeSrc }
+        if ($it.name -eq 'Claude') { $tip += $UiText.quotaClick; $row.Tag = 'claude-quota'; $row.Cursor = 'Hand' }
         $row.ToolTip = $tip -join "`n"
         $quotaPanel.Children.Add($row) | Out-Null
     }
@@ -952,9 +994,11 @@ $win.Add_MouseLeftButtonDown({ param($sender, $e)
     # Note the row before DragMove: its mouse capture leaves IsMouseOver stale afterwards.
     $procId = 0
     foreach ($c in @($rows.Children)) { if ($c.Tag -and $c.IsMouseOver) { $procId = [int]$c.Tag; break } }
+    $quotaHit = @($quotaPanel.Children | Where-Object { $_.Tag -eq 'claude-quota' -and $_.IsMouseOver }).Count -gt 0
     $x0 = $win.Left; $y0 = $win.Top
     try { $win.DragMove() } catch {}
     if ([math]::Abs($win.Left - $x0) -gt 3 -or [math]::Abs($win.Top - $y0) -gt 3) { $cfg.left = [int]$win.Left; $cfg.top = [int]$win.Top; Save-Cfg; return }
+    if ($quotaHit) { Request-ClaudeQuota; return }
     # A click (moved 3px or less) opens that session in Claude and clears its unread dot.
     if (-not $procId) { return }
     if ($script:unread.ContainsKey($procId)) { $script:unread.Remove($procId); Update-View }
@@ -1109,8 +1153,9 @@ $timer.Add_Tick({
         else { $summary.Text = $script:noticeText }
     }
     $script:tick++
-    if ($script:tick % 60 -eq 0) { Start-QuotaFetch }
+    if ($script:tick % 60 -eq 0) { [void](Start-QuotaFetch) }
     if ($script:tick % 15 -eq 0) { try { Update-Quota } catch {} }
+    elseif ($script:claudeFetch -and $script:claudeFetch.HasExited) { $script:claudeFetch = $null; try { Update-Quota; Show-ClaudeFetchResult } catch {} }
     # Every minute: compact the heap (incl. large strings from transcript reads) and hand free memory back.
     if ($script:tick % 30 -eq 0) {
         [System.Runtime.GCSettings]::LargeObjectHeapCompactionMode = 'CompactOnce'
@@ -1157,6 +1202,6 @@ $win.Add_Closing({ param($s, $e) if (-not $script:exiting) { $e.Cancel = $true; 
 [System.Windows.Media.RenderOptions]::ProcessRenderMode = 'SoftwareOnly'   # tiny window; saves ~20MB vs. hardware rendering
 $app = New-Object System.Windows.Application
 $app.ShutdownMode = 'OnExplicitShutdown'
-Start-QuotaFetch; Update-View; try { Update-Quota } catch {}; $timer.Start()
+[void](Start-QuotaFetch); Update-View; try { Update-Quota } catch {}; $timer.Start()
 if (-not $cfg.hidden) { $win.Show(); $pulseTimer.Start() }
 $app.Run() | Out-Null
