@@ -9,9 +9,9 @@ $lock = New-Object System.Threading.Mutex($false, 'Local\SessionLightsQuotaFetch
 try { if (-not $lock.WaitOne($(if ($Claude) { 45000 } else { 15000 }))) { exit 0 } } catch [System.Threading.AbandonedMutexException] {}
 $out = Join-Path $PSScriptRoot 'quota.json'
 $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
-$data = [ordered]@{ claude = $null; claudeTried = 0; claudeWaitUntil = 0; codex = $null }
+$data = [ordered]@{ claude = $null; claudeTried = 0; claudeWaitUntil = 0; claudeError = $null; codex = $null }
 # Keep the last good value of a source whose fetch fails or is skipped this round.
-if (Test-Path $out) { try { $old = Get-Content $out -Raw -Encoding UTF8 | ConvertFrom-Json; $data.claude = $old.claude; $data.claudeTried = [long]$old.claudeTried; $data.claudeWaitUntil = [long]$old.claudeWaitUntil; $data.codex = $old.codex } catch {} }
+if (Test-Path $out) { try { $old = Get-Content $out -Raw -Encoding UTF8 | ConvertFrom-Json; $data.claude = $old.claude; $data.claudeTried = [long]$old.claudeTried; $data.claudeWaitUntil = [long]$old.claudeWaitUntil; $data.claudeError = $old.claudeError; $data.codex = $old.codex } catch {} }
 function Save-Quota {
     $tmp = "$out.$PID.tmp"   # per-process, so a leftover worker from a restarted widget never shares it
     $data | ConvertTo-Json -Depth 4 | Set-Content $tmp -Encoding UTF8
@@ -23,9 +23,14 @@ function Save-Quota {
 $claudeDue = $Claude -and ($now -ge $data.claudeWaitUntil) -and (($now - $data.claudeTried) -ge 20)
 if ($claudeDue) {
     $data.claudeTried = $now
+    $data.claudeError = $null
     try { Save-Quota } catch {}   # saved first, so the next worker keeps the interval even when this call fails
     try {
-        $cred = Get-Content (Join-Path $env:USERPROFILE '.claude\.credentials.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $credFile = Join-Path $env:USERPROFILE '.claude\.credentials.json'
+        if (-not (Test-Path $credFile)) { $data.claudeError = 'login'; throw 'not logged in' }
+        $cred = Get-Content $credFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        # The CLI login expires on its own (loginEnded = time_limit) and leaves an empty token: nothing to send.
+        if (-not $cred.claudeAiOauth.accessToken) { $data.claudeError = 'login'; throw 'no token' }
         $h = @{ Authorization = "Bearer $($cred.claudeAiOauth.accessToken)"; 'anthropic-beta' = 'oauth-2025-04-20' }
         $u = Invoke-RestMethod -Uri 'https://api.anthropic.com/api/oauth/usage' -Headers $h -TimeoutSec 10
         $unix = { param($iso) if ($iso) { [DateTimeOffset]::Parse($iso, [Globalization.CultureInfo]::InvariantCulture).ToUnixTimeSeconds() } }
@@ -39,6 +44,7 @@ if ($claudeDue) {
         }
     } catch {
         $resp = $_.Exception.Response
+        if ($resp -and [int]$resp.StatusCode -eq 401) { $data.claudeError = 'login' }
         if ($resp -and [int]$resp.StatusCode -eq 429) {
             $wait = 0; [void][int]::TryParse([string]$resp.Headers['Retry-After'], [ref]$wait)
             # Counted from the response, not the request, so a slow reply does not shorten the wait.

@@ -58,7 +58,7 @@ $strings = @{
         showRowName = '显示这个会话名'; hideRowName = '隐藏这个会话名'; showWindow = '显示窗口'; hideNames = '隐藏会话名'
         quota5h = '5h'; quotaWeek = '周'; quotaUpdated = '更新于 {0}'; quotaBack = '{0} 后恢复'; quotaReset = '{0} 重置：{1}'
         quotaStale = '太久没更新，窗口已过期'; quotaClaudeSrc = '数据来自 Claude 桌面 App 的用量采样'
-        quotaClick = '点这一行，更新 Claude 额度'; quotaFetching = '正在更新 Claude 额度…'; quotaLimited = 'Claude 额度接口限流中，{0} 后再点更新'; quotaJust = 'Claude 额度刚查过，20 秒后可再点'; quotaDone = 'Claude 额度已更新'; quotaFailed = 'Claude 额度更新失败（网络或登录？），可再点重试'
+        quotaClick = '点这一行，更新 Claude 额度'; quotaFetching = '正在更新 Claude 额度…'; quotaLimited = 'Claude 额度接口限流中，{0} 后再点更新'; quotaJust = 'Claude 额度刚查过，20 秒后可再点'; quotaDone = 'Claude 额度已更新'; quotaFailed = 'Claude 额度更新失败（网络不通？），可再点重试'; quotaLogin = 'Claude Code 登录已过期：在终端运行 claude 重新登录后再点'
         quotaAt = '{0} 更新'; yesterday = '昨天'
     }
     en = @{
@@ -78,7 +78,7 @@ $strings = @{
         showRowName = 'Show this session name'; hideRowName = 'Hide this session name'; showWindow = 'Show window'; hideNames = 'Hide session names'
         quota5h = '5h'; quotaWeek = 'wk'; quotaUpdated = 'Updated {0}'; quotaBack = 'back in {0}'; quotaReset = '{0} resets: {1}'
         quotaStale = 'No recent sample; the window has expired'; quotaClaudeSrc = "From the Claude desktop app's usage samples"
-        quotaClick = 'Click this row to update Claude usage'; quotaFetching = 'Updating Claude usage…'; quotaLimited = 'Claude usage is rate limited; click to update in {0}'; quotaJust = 'Claude usage was just checked; click again in 20s'; quotaDone = 'Claude usage updated'; quotaFailed = 'Could not update Claude usage (network or login?); click to retry'
+        quotaClick = 'Click this row to update Claude usage'; quotaFetching = 'Updating Claude usage…'; quotaLimited = 'Claude usage is rate limited; click to update in {0}'; quotaJust = 'Claude usage was just checked; click again in 20s'; quotaDone = 'Claude usage updated'; quotaFailed = 'Could not update Claude usage (network down?); click to retry'; quotaLogin = 'Claude Code login expired: run claude in a terminal to sign in, then click again'
         quotaAt = 'updated {0}'; yesterday = 'yesterday'
     }
 }
@@ -703,6 +703,7 @@ function Show-ClaudeFetchResult {
     $left = [long]$q.claudeWaitUntil - [DateTimeOffset]::Now.ToUnixTimeSeconds()
     $script:noticeText = if ([long]$q.claude.at -gt $script:claudeAtBefore) { $UiText.quotaDone }
         elseif ($left -gt 0) { $UiText.quotaLimited -f (Format-Countdown ([TimeSpan]::FromSeconds($left))) }
+        elseif ($q.claudeError -eq 'login') { $UiText.quotaLogin }
         else { $UiText.quotaFailed }
     $summary.Text = $script:noticeText; $script:noticeUntil = [DateTime]::Now.AddSeconds(5)
 }
