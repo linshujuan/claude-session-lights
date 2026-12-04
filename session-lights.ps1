@@ -52,7 +52,8 @@ function Get-WaitMark($s) {
 }
 function Test-SameWait([string]$mark, $s) {
     $a = $mark -split '\|', 2; $b = (Get-WaitMark $s) -split '\|', 2
-    $a[0] -eq $b[0] -and (-not $a[1] -or -not $b[1] -or $a[1] -eq $b[1])
+    # Two known ids decide alone: reopening a session restarts it with a new timestamp on the same question.
+    if ($a[1] -and $b[1]) { $a[1] -eq $b[1] } else { $a[0] -eq $b[0] }
 }
 function Test-Dismissed($s) {
     $d = $cfg.dismissed.PSObject.Properties[(Get-SessionKey $s)]
@@ -955,7 +956,9 @@ function Update-View {
     foreach ($s in @($sessions) + $dormantRows) {
         $d = $cfg.dismissed.PSObject.Properties[(Get-SessionKey $s)]
         if (-not $d) { continue }
-        if (-not (Test-SameWait $d.Value $s)) { $cfg.dismissed.PSObject.Properties.Remove($d.Name); $dropped = $true }
+        # A record with an id outlives a poll that read none (a reopened session's transcript can be busy).
+        $unread = -not $d.Value.EndsWith('|') -and (Get-WaitMark $s).EndsWith('|')
+        if (-not $unread -and -not (Test-SameWait $d.Value $s)) { $cfg.dismissed.PSObject.Properties.Remove($d.Name); $dropped = $true }
         elseif ($d.Value -ne (Get-WaitMark $s) -and $d.Value.EndsWith('|') -and [string]$s.status -eq 'waiting') { $d.Value = Get-WaitMark $s; $dropped = $true }   # id now known
     }
     if ($dropped) { Save-Cfg }
