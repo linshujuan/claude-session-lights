@@ -36,7 +36,28 @@ if (Test-Path $cfgPath) {
 }
 # Sessions whose name is hidden one by one, keyed by the desktop's stable session id.
 $cfg | Add-Member -Force -NotePropertyName hiddenSessions -NotePropertyValue @($(if ($cfg.PSObject.Properties['hiddenSessions']) { $cfg.hiddenSessions }) | Where-Object { $_ })
+# Waiting rows dismissed by hand: session key -> the question it was waiting on when dismissed.
+$cfg | Add-Member -Force -NotePropertyName dismissed -NotePropertyValue $(if ($cfg.PSObject.Properties['dismissed'] -and $cfg.dismissed) { $cfg.dismissed } else { [pscustomobject]@{} })
 function Get-SessionKey($s) { if ($s.hostSessionId) { [string]$s.hostSessionId } else { [string]$s.sessionId } }
+# Where a non-desktop session runs (desktop sessions, the usual case, get no label).
+function Get-SessionSource($s) {
+    $ep = if ($s.PSObject.Properties['entrypoint']) { [string]$s.entrypoint } else { '' }
+    switch -Wildcard ($ep) { 'cli' { $UiText.srcCli } '*vscode*' { $UiText.srcVscode } 'claude-desktop' { $null } '' { $null } default { $ep } }
+}
+# Which wait a session is in: "statusUpdatedAt|questionId". A turn can ask twice without a status change,
+# so the id counts too, but an id read only after the dismissal is the same wait, not a new one.
+function Get-WaitMark($s) {
+    $qid = if ($s.PSObject.Properties['questionId']) { [string]$s.questionId } else { '' }
+    "$([string]$s.statusUpdatedAt)|$qid"
+}
+function Test-SameWait([string]$mark, $s) {
+    $a = $mark -split '\|', 2; $b = (Get-WaitMark $s) -split '\|', 2
+    $a[0] -eq $b[0] -and (-not $a[1] -or -not $b[1] -or $a[1] -eq $b[1])
+}
+function Test-Dismissed($s) {
+    $d = $cfg.dismissed.PSObject.Properties[(Get-SessionKey $s)]
+    [bool]($d -and [string]$s.status -eq 'waiting' -and (Test-SameWait $d.Value $s))
+}
 function Test-NameHidden($s) { $cfg.hideNames -or ($cfg.hiddenSessions -contains (Get-SessionKey $s)) }
 function Save-Cfg { try { $cfg | ConvertTo-Json | Set-Content $cfgPath -Encoding UTF8 } catch {} }
 
@@ -49,7 +70,9 @@ $strings = @{
         actAgent = '子代理：{0}'; actWeb = '正在查网页'; actMcp = '正在调用 {0}'; actOther = '正在用 {0}'
         waitReply = '你的回复'; waitAnswer = '回答问题'; waitPlan = '批准计划'; subagentsBg = '子代理在后台跑'
         noClaude = '没找到 Claude 窗口'; noUi = '没读到 Claude 的侧栏（收起了？），没有切换'
-        dormantTip = 'Claude 回收了这个会话的空闲进程，点一下就恢复'; removeRow = '从面板移除这一行'
+        dormantTip = 'Claude 回收了这个会话的空闲进程，点一下就恢复'; removeRow = '从面板移除这一行'; dismissTip = '先不显示（有新问题再出现）'
+        workTip = '今天上班：{0}（开机、唤醒，或离开 3 小时后回来）'
+        srcCli = '终端'; srcVscode = 'VS Code'; srcTip = '来源：{0}'
         notInSidebar = '侧栏里没找到这个会话'; ambiguous = '侧栏有同名会话，没有切换'; openFailed = '切换失败'
         sessionN = '会话 {0}'; askPrefix = '问：'; unreadTip = '刚跑完，还没看（点一下这行消掉）'
         goneTip = '运行中途消失了（崩溃或被关掉）'; subsTip = '子代理 {0} 个在跑'; empty = '没有运行中的会话'
@@ -69,7 +92,9 @@ $strings = @{
         actAgent = 'Subagent: {0}'; actWeb = 'Browsing the web'; actMcp = 'Calling {0}'; actOther = 'Using {0}'
         waitReply = 'your reply'; waitAnswer = 'an answer'; waitPlan = 'plan approval'; subagentsBg = 'Subagents working in the background'
         noClaude = 'Claude window not found'; noUi = "Couldn't read Claude's sidebar (collapsed?): not switching"
-        dormantTip = 'Claude stopped this idle session; click to reopen it'; removeRow = 'Remove this row'
+        dormantTip = 'Claude stopped this idle session; click to reopen it'; removeRow = 'Remove this row'; dismissTip = 'Hide for now (shows again on a new question)'
+        workTip = 'Work started {0} (logon, wake, or back after 3h away)'
+        srcCli = 'terminal'; srcVscode = 'VS Code'; srcTip = 'Source: {0}'
         notInSidebar = 'Session not found in the sidebar'; ambiguous = 'Several sidebar matches: not switching'; openFailed = 'Could not open the session'
         sessionN = 'Session {0}'; askPrefix = 'Q: '; unreadTip = 'Just finished, not seen yet (click the row to clear)'
         goneTip = 'Vanished while working (crashed or closed)'; subsTip = '{0} subagent(s) working'; empty = 'No running sessions'
@@ -110,6 +135,7 @@ $states = @{
           <Ellipse Width="4.6" Height="4.6" Fill="#B3FFFFFF"/>
           <Line x:Name="EyeSlash" X1="2.5" Y1="13.5" X2="13.5" Y2="2.5" Stroke="#B3FFFFFF" StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
         </Grid>
+        <TextBlock x:Name="WorkTime" DockPanel.Dock="Right" Foreground="#80FFFFFF" FontSize="11" FontFamily="Microsoft YaHei UI" Margin="10,0,0,0" VerticalAlignment="Center"/>
         <TextBlock x:Name="Summary" Foreground="#CCFFFFFF" FontSize="11" FontFamily="Microsoft YaHei UI" VerticalAlignment="Center"/>
       </DockPanel>
       <StackPanel x:Name="Quota" Margin="0,0,0,6"/>
@@ -120,6 +146,7 @@ $states = @{
 '@
 $win = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
 $rows = $win.FindName('Rows'); $summary = $win.FindName('Summary'); $quotaPanel = $win.FindName('Quota')
+$workTime = $win.FindName('WorkTime')
 $eye = $win.FindName('EyeBtn'); $eyeSlash = $win.FindName('EyeSlash'); $closeBtn = $win.FindName('CloseBtn')
 $closeBtn.ToolTip = $UiText.toTray; $eye.ToolTip = $UiText.eyeTip
 $vs = [System.Windows.SystemParameters]
@@ -546,9 +573,14 @@ function Test-DormantWaiting($d) {
     if (-not $q) { return $false }
     $d.transcriptLength = [long](($script:askCache[[string]$d.sessionId].key -split '\|')[0])   # still asking: no re-read until it grows again
     $qid = $script:askCache[[string]$d.sessionId].id
+    $oldQ = $d.question; $oldId = if ($d.PSObject.Properties['questionId']) { $d.questionId } else { $null }
     if ([string]$q -ne [string]$d.question -or [string]$qid -ne [string]$d.questionId) {   # moved on to another unanswered question
         $d | Add-Member -Force -NotePropertyName question -NotePropertyValue $q
         $d | Add-Member -Force -NotePropertyName questionId -NotePropertyValue $qid
+        # Another question is a new wait, so a dismissed row returns; an id read late for the same one is not.
+        if ([string]$q -ne [string]$oldQ -or ($qid -and $oldId -and [string]$qid -ne [string]$oldId)) {
+            $d | Add-Member -Force -NotePropertyName statusUpdatedAt -NotePropertyValue ([DateTimeOffset]::Now.ToUnixTimeMilliseconds())
+        }
         $script:dormantDirty = $true
     }
     $true
@@ -654,6 +686,7 @@ function Get-RowTip([int]$procId) {
     if ($script:unread[$procId]) { $tip = "$tip · $($UiText.unreadTip)" }
     if ($s.PSObject.Properties['dormant'] -and $s.dormant) { $tip = "$tip`n$($UiText.dormantTip)" }
     if ($st -eq 'gone') { $tip = $UiText.goneTip }
+    $src = Get-SessionSource $s; if ($src) { $tip = "$tip`n$($UiText.srcTip -f $src)" }
     if ($st -eq 'busy') {
         if (-not $hideThis -and $s.PSObject.Properties['action'] -and $s.action) { $tip = "$tip`n$($s.action)" }
         $subs = if ($s.PSObject.Properties['subagents']) { [int]$s.subagents } else { 0 }
@@ -716,8 +749,9 @@ function Get-LiveQuota([string]$name, [double]$maxMinutes = 10) {
     $at = [DateTimeOffset]::FromUnixTimeSeconds([long]$c.at).LocalDateTime
     if (([DateTime]::Now - $at).TotalMinutes -ge $maxMinutes) { return $null }
     $now = [DateTime]::Now
-    $fr = if ($c.fhReset) { [DateTimeOffset]::FromUnixTimeSeconds([long]$c.fhReset).LocalDateTime } else { $null }
-    $sr = if ($c.sdReset) { [DateTimeOffset]::FromUnixTimeSeconds([long]$c.sdReset).LocalDateTime } else { $null }
+    # -as: an older quota.json stored a missing reset time as {}, which a [long] cast throws on.
+    $fr = if ($c.fhReset -as [long]) { [DateTimeOffset]::FromUnixTimeSeconds([long]$c.fhReset).LocalDateTime } else { $null }
+    $sr = if ($c.sdReset -as [long]) { [DateTimeOffset]::FromUnixTimeSeconds([long]$c.sdReset).LocalDateTime } else { $null }
     [pscustomobject]@{
         fh = Get-WindowPct $c.fh $fr; fhReset = $fr
         sd = Get-WindowPct $c.sd $sr; sdReset = $sr
@@ -828,6 +862,40 @@ function New-QuotaCell($label, $pct, $reset) {
     $sp
 }
 
+# Today's work start, as KindleDash shows it: the earliest logon / wake after 05:00, or KindleDash
+# publish.py's record of the first return after 3h idle (for nights the PC stays on).
+$workStatePath = 'E:\KindleDash\server\workstart-state.json'
+$script:workEvent = @{ day = $null; at = $null; checkedAt = [DateTime]::MinValue; returned = $null }
+function Update-WorkStart {
+    $today = [DateTime]::Today
+    if ($script:workEvent.day -ne $today) { $script:workEvent = @{ day = $today; at = $null; checkedAt = [DateTime]::MinValue; returned = $null } }
+    # The event query costs ~0.25s: once found it stays for the day, otherwise retry every 10 minutes.
+    if (-not $script:workEvent.at -and ([DateTime]::Now - $script:workEvent.checkedAt).TotalMinutes -ge 10 -and [DateTime]::Now.Hour -ge 5) {
+        $script:workEvent.checkedAt = [DateTime]::Now
+        $since = $today.AddHours(5).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss')
+        $xp = "*[System[TimeCreated[@SystemTime>='$since'] and ((Provider[@Name='Microsoft-Windows-Winlogon'] and EventID=7001) or (Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=131))]]"
+        try { $ev = Get-WinEvent -LogName System -FilterXPath $xp -Oldest -MaxEvents 1 -ErrorAction Stop; if ($ev) { $script:workEvent.at = $ev.TimeCreated } } catch {}
+    }
+    $found = @($script:workEvent.at)
+    if (Test-Path $workStatePath) {
+        try {
+            $r = [string](Read-Shared $workStatePath | ConvertFrom-Json).returned
+            if ($r) { $t = [DateTimeOffset]::Parse($r, [Globalization.CultureInfo]::InvariantCulture).LocalDateTime; if ($t.Date -eq $today) { $script:workEvent.returned = $t } }
+        } catch {}
+    }
+    $found += $script:workEvent.returned   # last good read, so a half-written state file does not blank the time
+    $at = @($found | Where-Object { $_ } | Sort-Object) | Select-Object -First 1
+    $workTime.Inlines.Clear()
+    if ($at -and -not $cfg.compact) {
+        # A clock glyph marks what the bare time is (the user wanted no 上班 word in front).
+        $icon = New-Object System.Windows.Documents.Run ([string][char]0xE823)
+        $icon.FontFamily = 'Segoe MDL2 Assets'; $icon.FontSize = 10
+        $workTime.Inlines.Add($icon); $workTime.Inlines.Add((New-Object System.Windows.Documents.Run (' ' + $at.ToString('HH:mm'))))
+    }
+    $workTime.ToolTip = if ($at) { $UiText.workTip -f $at.ToString('HH:mm') } else { $null }
+    $workTime.Visibility = if ($at -and -not $cfg.compact) { 'Visible' } else { 'Collapsed' }
+}
+
 function Update-Quota {
     $quotaPanel.Children.Clear()
     if ($cfg.compact) { $quotaPanel.Visibility = 'Collapsed'; return }
@@ -881,12 +949,28 @@ function Update-View {
     $k = 0; foreach ($s in @($sessions) + $dormantRows) { $k++; $s | Add-Member -Force -NotePropertyName idx -NotePropertyValue $k }
     $script:latest = @{}; foreach ($s in @($sessions) + $dormantRows) { $script:latest[[int]$s.pid] = $s }
     $script:liveNames = @(@($sessions) + $dormantRows | ForEach-Object { [string]$_.name } | Where-Object { $_ })
+    # A dismissed row comes back once its session moves on (a status change or another question). An idle
+    # with the same mark is a transcript read that failed this poll, so the record stays.
+    $dropped = $false
+    foreach ($s in @($sessions) + $dormantRows) {
+        $d = $cfg.dismissed.PSObject.Properties[(Get-SessionKey $s)]
+        if (-not $d) { continue }
+        if (-not (Test-SameWait $d.Value $s)) { $cfg.dismissed.PSObject.Properties.Remove($d.Name); $dropped = $true }
+        elseif ($d.Value -ne (Get-WaitMark $s) -and $d.Value.EndsWith('|') -and [string]$s.status -eq 'waiting') { $d.Value = Get-WaitMark $s; $dropped = $true }   # id now known
+    }
+    if ($dropped) { Save-Cfg }
+    $shown = @($sessions | Where-Object { -not (Test-Dismissed $_) })
+    $anyDismissed = $shown.Count -lt @($sessions).Count
+    $sessions = $shown
+    $shown = @($dormantRows | Where-Object { -not (Test-Dismissed $_) })
+    if ($shown.Count -lt $dormantRows.Count) { $anyDismissed = $true }
+    $dormantRows = $shown
     $sessions = @(@($sessions | Where-Object { $_.status -eq 'waiting' }) + $dormantRows + @($sessions | Where-Object { $_.status -ne 'waiting' }) +
                   @($script:ghosts.Values | ForEach-Object { $_.s }))
     # Skip the rebuild when nothing visible changed.
     $sig = (@($sessions | ForEach-Object {
         "$($_.pid)|$($_.status)|$($_.waitingFor)|$($_.name)|$($_.question)|$($_.subagents)|$($script:unread[[int]$_.pid])"
-    }) -join ';') + "|$($cfg.hideNames)|$($cfg.compact)|$($cfg.hiddenSessions -join ',')"
+    }) -join ';') + "|$($cfg.hideNames)|$($cfg.compact)|$($cfg.hiddenSessions -join ',')|$(@($cfg.dismissed.PSObject.Properties.Name) -join ',')|$anyDismissed"
     if ($sig -eq $script:lastSig) { return }
     $script:lastSig = $sig
     $rows.Children.Clear()
@@ -931,6 +1015,13 @@ function Update-View {
             $t.FontFamily = 'Microsoft YaHei UI'; $t.MaxWidth = 200; $t.TextTrimming = 'CharacterEllipsis'
             $t.VerticalAlignment = 'Center'; $t.Margin = '0,0,10,0'
             $row.Children.Add($t) | Out-Null
+            $src = Get-SessionSource $s
+            if ($src) {
+                $srcText = New-Object System.Windows.Controls.TextBlock
+                $srcText.Text = $src; $srcText.Foreground = Get-Brush '#80FFFFFF'; $srcText.FontSize = 10
+                $srcText.FontFamily = 'Microsoft YaHei UI'; $srcText.VerticalAlignment = 'Center'; $srcText.Margin = '-4,0,10,0'
+                $row.Children.Add($srcText) | Out-Null
+            }
             if ($unreadDot) { $row.Children.Add($unreadDot) | Out-Null }
 
             $a = New-Object System.Windows.Controls.TextBlock
@@ -962,6 +1053,25 @@ function Update-View {
             })
             [void]$row.Children.Add($rowEye)
         }
+        if ($st -eq 'waiting') {
+            # Hover-only x: hide this waiting row until the session moves on.
+            $rowX = New-Object System.Windows.Controls.Grid
+            $rowX.Width = 13; $rowX.Height = 13; $rowX.Margin = '6,0,0,0'; $rowX.VerticalAlignment = 'Center'
+            $rowX.Background = [System.Windows.Media.Brushes]::Transparent; $rowX.Cursor = 'Hand'; $rowX.Visibility = 'Hidden'
+            $rowX.ToolTip = $UiText.dismissTip; $rowX.Tag = [int]$s.pid
+            foreach ($ln in @(@(3, 3, 10, 10), @(10, 3, 3, 10))) {
+                $l = New-Object System.Windows.Shapes.Line
+                $l.X1 = $ln[0]; $l.Y1 = $ln[1]; $l.X2 = $ln[2]; $l.Y2 = $ln[3]; $l.Stroke = Get-Brush '#99FFFFFF'; $l.StrokeThickness = 1.3
+                [void]$rowX.Children.Add($l)
+            }
+            $rowX.Add_MouseLeftButtonUp({ param($sender, $e)
+                $e.Handled = $true
+                $rs = $script:latest[[int]$sender.Tag]; if (-not $rs -or -not $rs.statusUpdatedAt) { return }
+                $cfg.dismissed | Add-Member -Force -NotePropertyName (Get-SessionKey $rs) -NotePropertyValue (Get-WaitMark $rs)
+                Save-Cfg; Update-View
+            })
+            [void]$row.Children.Add($rowX)
+        }
         # Wrapped in a Border so the row can flash; Tag carries the pid for click handling.
         $cell = New-Object System.Windows.Controls.Border
         $cell.CornerRadius = 4; $cell.Padding = '4,1,4,1'; $cell.Margin = '-4,0,-4,0'
@@ -975,7 +1085,7 @@ function Update-View {
         if ($script:flashUntil.ContainsKey([int]$s.pid)) { [void]$script:flashRows.Add($cell) }
         $rows.Children.Add($cell) | Out-Null
     }
-    if ($i -eq 0) {
+    if ($i -eq 0 -and -not $anyDismissed) {   # all rows dismissed is not "no sessions"
         $empty = New-Object System.Windows.Controls.TextBlock
         $empty.Text = $UiText.empty; $empty.Foreground = Get-Brush '#88FFFFFF'; $empty.FontSize = 11
         $empty.FontFamily = 'Microsoft YaHei UI'
@@ -1062,7 +1172,7 @@ $miRemove.Add_Click({
 })
 $miSound.Add_Click({ $cfg.sound = $miSound.IsChecked; Save-Cfg })
 $miHide.Add_Click({ $cfg.hideNames = $miHide.IsChecked; Save-Cfg; Update-View })
-$miCompact.Add_Click({ $cfg.compact = $miCompact.IsChecked; Save-Cfg; Update-View; Update-Quota })
+$miCompact.Add_Click({ $cfg.compact = $miCompact.IsChecked; Save-Cfg; Update-View; Update-Quota; Update-WorkStart })
 $miExit.Add_Click({ Exit-Lights })
 $win.ContextMenu = $menu
 
@@ -1155,7 +1265,7 @@ $timer.Add_Tick({
     }
     $script:tick++
     if ($script:tick % 60 -eq 0) { [void](Start-QuotaFetch) }
-    if ($script:tick % 15 -eq 0) { try { Update-Quota } catch {} }
+    if ($script:tick % 15 -eq 0) { try { Update-Quota } catch {}; try { Update-WorkStart } catch {} }
     elseif ($script:claudeFetch -and $script:claudeFetch.HasExited) { $script:claudeFetch = $null; try { Update-Quota; Show-ClaudeFetchResult } catch {} }
     # Every minute: compact the heap (incl. large strings from transcript reads) and hand free memory back.
     if ($script:tick % 30 -eq 0) {
@@ -1203,6 +1313,6 @@ $win.Add_Closing({ param($s, $e) if (-not $script:exiting) { $e.Cancel = $true; 
 [System.Windows.Media.RenderOptions]::ProcessRenderMode = 'SoftwareOnly'   # tiny window; saves ~20MB vs. hardware rendering
 $app = New-Object System.Windows.Application
 $app.ShutdownMode = 'OnExplicitShutdown'
-[void](Start-QuotaFetch); Update-View; try { Update-Quota } catch {}; $timer.Start()
+[void](Start-QuotaFetch); Update-View; try { Update-Quota } catch {}; try { Update-WorkStart } catch {}; $timer.Start()
 if (-not $cfg.hidden) { $win.Show(); $pulseTimer.Start() }
 $app.Run() | Out-Null

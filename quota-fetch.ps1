@@ -33,7 +33,8 @@ if ($claudeDue) {
         if (-not $cred.claudeAiOauth.accessToken) { $data.claudeError = 'login'; throw 'no token' }
         $h = @{ Authorization = "Bearer $($cred.claudeAiOauth.accessToken)"; 'anthropic-beta' = 'oauth-2025-04-20' }
         $u = Invoke-RestMethod -Uri 'https://api.anthropic.com/api/oauth/usage' -Headers $h -TimeoutSec 10
-        $unix = { param($iso) if ($iso) { [DateTimeOffset]::Parse($iso, [Globalization.CultureInfo]::InvariantCulture).ToUnixTimeSeconds() } }
+        # An explicit $null: a block that outputs nothing is serialized as {} and breaks the widget's read.
+        $unix = { param($iso) if ($iso) { [DateTimeOffset]::Parse($iso, [Globalization.CultureInfo]::InvariantCulture).ToUnixTimeSeconds() } else { $null } }
         # Only the weekly figure is shown, so a reply without it keeps the last good snapshot.
         if ($null -ne $u.seven_day.utilization) {
             $data.claude = [ordered]@{
