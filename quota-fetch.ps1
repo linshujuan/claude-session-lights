@@ -1,5 +1,5 @@
 # Fetches live account-wide plan limits and writes them to quota.json, run hidden by session-lights.ps1.
-#   Claude: Anthropic OAuth usage endpoint, only with -Claude (the widget passes it when its Claude row is clicked).
+#   Claude: Anthropic OAuth usage endpoint, once an hour, or now with -Claude (the widget passes it when its Claude row is clicked).
 #   Codex:  the local Codex app-server (the rollout logs only update when a Codex turn ends).
 param([switch]$Claude)
 $ErrorActionPreference = 'Stop'
@@ -18,9 +18,10 @@ function Save-Quota {
     Move-Item $tmp $out -Force
 }
 
-# Claude: Anthropic's OAuth usage endpoint, never polled (the user asked for no repeated calls, and a VPN
-# that is down makes it fail): only on a click, and never while a 429 Retry-After is pending.
-$claudeDue = $Claude -and ($now -ge $data.claudeWaitUntil) -and (($now - $data.claudeTried) -ge 20)
+# Claude: Anthropic's OAuth usage endpoint, at most once an hour on its own (polling every 5 minutes hit a 429)
+# or on a click, and never while a 429 Retry-After is pending. A failed try also waits the hour (VPN down).
+$claudeGap = if ($Claude) { 20 } else { 3600 }
+$claudeDue = ($now -ge $data.claudeWaitUntil) -and (($now - $data.claudeTried) -ge $claudeGap)
 if ($claudeDue) {
     $data.claudeTried = $now
     $data.claudeError = $null

@@ -705,8 +705,8 @@ $quotaFile = Join-Path $PSScriptRoot 'quota.json'
 $script:quotaFetch = $null
 $script:claudeFetch = $null
 $script:claudeAtBefore = 0
-# Live account-wide limits come from quota-fetch.ps1, run hidden every 2 minutes; Claude is fetched only
-# when its row is clicked (-Claude), so nothing polls Anthropic.
+# Live account-wide limits come from quota-fetch.ps1, run hidden every 2 minutes; Claude is fetched there
+# once an hour, or right away when its row is clicked (-Claude).
 function Start-QuotaFetch([switch]$Claude) {   # returns whether a fetch is now running
     $slot = if ($Claude) { 'claudeFetch' } else { 'quotaFetch' }
     $cur = Get-Variable -Scope Script -Name $slot -ValueOnly
