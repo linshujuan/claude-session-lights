@@ -27,7 +27,7 @@ if (-not $Probe) {
 
 $sessDir  = if ($SessionsDir) { $SessionsDir } else { Join-Path $env:USERPROFILE '.claude\sessions' }
 $cfgPath  = Join-Path $PSScriptRoot 'settings.json'
-$cfg = [pscustomobject]@{ left = 40; top = 40; hideNames = $false; compact = $false; sound = $true; hidden = $false; mainDir = $null; lang = 'auto' }
+$cfg = [pscustomobject]@{ left = 40; top = 40; hideNames = $false; compact = $false; collapseIdle = $false; sound = $true; hidden = $false; mainDir = $null; lang = 'auto' }
 if (Test-Path $cfgPath) {
     try {
         $saved = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -65,6 +65,7 @@ function Save-Cfg { try { $cfg | ConvertTo-Json | Set-Content $cfgPath -Encoding
 $strings = @{
     zh = @{
         busy = '运行中'; waiting = '等你处理'; idle = '空闲'; gone = '已中断'
+        idleFold = '空闲 {0}'; idleFoldTip = '点一下折叠 / 展开空闲会话（刚跑完没看的不折叠）'
         toTray = '收进托盘'; eyeTip = '显示/隐藏会话名'; rowEyeTip = '只隐藏 / 显示这个会话名'
         noQuestionText = '（有问题等你回答）'; planPending = '计划等你批准'
         actEdit = '正在编辑 {0}'; actRead = '正在读 {0}'; actRun = '正在运行：{0}'; actSearch = '正在搜索 {0}'
@@ -87,6 +88,7 @@ $strings = @{
     }
     en = @{
         busy = 'Working'; waiting = 'Waiting for you'; idle = 'Idle'; gone = 'Interrupted'
+        idleFold = 'Idle {0}'; idleFoldTip = 'Click to collapse / expand idle sessions (unseen ones stay)'
         toTray = 'Hide to tray'; eyeTip = 'Show / hide session names'; rowEyeTip = 'Hide / show this session name only'
         noQuestionText = '(a question is waiting for you)'; planPending = 'A plan is waiting for approval'
         actEdit = 'Editing {0}'; actRead = 'Reading {0}'; actRun = 'Running: {0}'; actSearch = 'Searching {0}'
@@ -968,23 +970,44 @@ function Update-View {
     $shown = @($dormantRows | Where-Object { -not (Test-Dismissed $_) })
     if ($shown.Count -lt $dormantRows.Count) { $anyDismissed = $true }
     $dormantRows = $shown
-    $sessions = @(@($sessions | Where-Object { $_.status -eq 'waiting' }) + $dormantRows + @($sessions | Where-Object { $_.status -ne 'waiting' }) +
-                  @($script:ghosts.Values | ForEach-Object { $_.s }))
+    # Waiting first, then working and just-interrupted rows; idle ones last, under a fold toggle.
+    $sessions = @(@($sessions | Where-Object { $_.status -eq 'waiting' }) + $dormantRows +
+                  @($sessions | Where-Object { $_.status -notin 'waiting', 'idle' }) +
+                  @($script:ghosts.Values | ForEach-Object { $_.s }) +
+                  @($sessions | Where-Object { $_.status -eq 'idle' }))
     # Skip the rebuild when nothing visible changed.
     $sig = (@($sessions | ForEach-Object {
         "$($_.pid)|$($_.status)|$($_.waitingFor)|$($_.name)|$($_.question)|$($_.subagents)|$($script:unread[[int]$_.pid])"
-    }) -join ';') + "|$($cfg.hideNames)|$($cfg.compact)|$($cfg.hiddenSessions -join ',')|$(@($cfg.dismissed.PSObject.Properties.Name) -join ',')|$anyDismissed"
+    }) -join ';') + "|$($cfg.hideNames)|$($cfg.compact)|$($cfg.collapseIdle)|$($cfg.hiddenSessions -join ',')|$(@($cfg.dismissed.PSObject.Properties.Name) -join ',')|$anyDismissed"
     if ($sig -eq $script:lastSig) { return }
     $script:lastSig = $sig
     $rows.Children.Clear()
     $script:busyDots.Clear()
     $script:flashRows.Clear()
     $n = @{ busy = 0; waiting = 0; idle = 0 }
+    $idleTotal = @($sessions | Where-Object { [string]$_.status -eq 'idle' }).Count
+    $script:idleToggle = $null
     $i = 0
     foreach ($s in $sessions) {
         $i++
         $st = [string]$s.status
         if ($n.ContainsKey($st)) { $n[$st]++ }
+        if ($st -eq 'idle' -and -not $script:idleToggle) {
+            # One clickable line above the idle rows folds them away.
+            $tg = New-Object System.Windows.Controls.TextBlock
+            $arrow = if ($cfg.collapseIdle) { '▸' } else { '▾' }
+            $tg.Text = if ($cfg.compact) { "$arrow $idleTotal" } else { "$arrow " + ($UiText.idleFold -f $idleTotal) }
+            $tg.Foreground = Get-Brush '#99FFFFFF'; $tg.FontSize = 10.5; $tg.FontFamily = 'Microsoft YaHei UI'
+            $tg.Margin = '0,4,0,1'; $tg.Cursor = 'Hand'; $tg.Background = [System.Windows.Media.Brushes]::Transparent
+            $tg.ToolTip = $UiText.idleFoldTip
+            $tg.Add_MouseLeftButtonUp({ param($sender, $e)
+                $e.Handled = $true; $cfg.collapseIdle = -not $cfg.collapseIdle; Save-Cfg; Update-View
+            })
+            $script:idleToggle = $tg
+            $rows.Children.Add($tg) | Out-Null
+        }
+        # A finished-but-unseen idle row stays visible when folded.
+        if ($st -eq 'idle' -and $cfg.collapseIdle -and -not $script:unread[[int]$s.pid]) { continue }
         $meta = $states[$st]; if (-not $meta) { $meta = @{ color = '#9CA3AF'; label = $st } }
 
         $row = New-Object System.Windows.Controls.StackPanel
@@ -1101,7 +1124,7 @@ function Update-View {
 
 # Drag anywhere to move; position is remembered.
 $win.Add_MouseLeftButtonDown({ param($sender, $e)
-    if ($eye.IsMouseOver -or $closeBtn.IsMouseOver) { return }
+    if ($eye.IsMouseOver -or $closeBtn.IsMouseOver -or ($script:idleToggle -and $script:idleToggle.IsMouseOver)) { return }
     foreach ($c in @($rows.Children)) {
         if ($c.Tag -and $c.IsMouseOver) { foreach ($x in $c.Child.Children) { if ($x -is [System.Windows.Controls.Grid] -and $x.IsMouseOver) { return } } }
     }

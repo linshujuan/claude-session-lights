@@ -19,6 +19,7 @@ With session names hidden (for screen sharing):
 - **Waiting detection that Claude Code itself does not report.** A turn that ends on a question is recorded as `idle`; the widget reads the transcript tail and shows it as *waiting* when the turn ended with an unanswered `AskUserQuestion`, a pending plan approval (`ExitPlanMode`), a wrap-up question, or a last line ending in `?` / `？`. The question text is shown in the row's tooltip.
 - **Subagent aware.** A session whose background subagents are still writing is shown as *working* (`×N` subagents), not idle.
 - **Alerts without noise.** A row (and the window border) flashes three times and a system chime plays once a session has been waiting for 4 seconds — once per question, not on every flicker.
+- **Busy rows on top, idle ones foldable.** Waiting and working sessions come first; idle sessions sit at the bottom under an `▾ Idle N` line — click it to fold them away (a finished session you have not seen yet stays visible).
 - **Unread dot.** A red dot marks a session that just finished a turn; click the row to clear it.
 - **Click a row to open the session.** Claude is brought to the front and the session is opened from its sidebar via UI Automation. Split view works like a sidebar click: the pane already showing the session gets focus, otherwise the session opens in the focused pane.
 - **Waiting sessions stay listed.** Claude stops the process of an idle session after a while; a session that was waiting on you keeps its amber row until you answer, reopen, archive or delete it (right-click → Remove this row to drop it by hand). These rows count as waiting in the header and the tray. The list survives a restart in `dormant.json`. Terminal sessions are not kept: they cannot be reopened from the sidebar.
@@ -82,6 +83,7 @@ powershell -NoProfile -File session-lights.ps1 -Probe     # print each session's
 | `lang` | `auto` (default), `zh` or `en` |
 | `mainDir` | Your usual project folder; a session's folder is shown in its tooltip only when it differs |
 | `hideNames`, `hiddenSessions` | All names hidden / names hidden one by one |
+| `collapseIdle` | Idle sessions folded |
 | `compact`, `sound`, `hidden`, `left`, `top` | Lights-only mode, chime, hidden to tray, window position |
 
 ## How it works
